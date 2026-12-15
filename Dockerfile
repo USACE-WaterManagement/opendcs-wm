@@ -1,4 +1,4 @@
-ARG VERSION="sha-b3db2dc"
+ARG VERSION="sha-b4e67b2"
 ARG MARKER="a"
 
 # Intermediate container here to build district computations
