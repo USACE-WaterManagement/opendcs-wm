@@ -13,8 +13,9 @@
 //! 3. asks the database which computation applications belong to this image
 //!    ([`applist`]),
 //! 4. starts one java process per application and copies its output ([`app`]),
-//! 5. exits once every application has exited, so the container runtime
-//!    replaces the pod.
+//! 5. starts an application again when it exits, waiting longer each time it
+//!    keeps failing ([`app::RestartPolicy`]), and exits once nothing is running
+//!    and nothing is coming back, so the container runtime replaces the pod.
 //!
 //! Rust replacement for the Go `appstarter` program. See `README.md` for the
 //! behaviour differences that matter to an operator.
