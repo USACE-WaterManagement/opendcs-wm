@@ -3,7 +3,7 @@ ARG MARKER="a"
 
 # Intermediate container here to build the appstarter supervisor
 # this needs to be build per-platform
-FROM rust:1.100.0-slim AS appstarter_builder
+FROM rust:1.100-alpine AS appstarter_builder
 WORKDIR /usr/src/app
 COPY appstarter/ ./
 # Cargo.lock is checked in, --locked keeps the image build reproducible.
@@ -25,7 +25,7 @@ USER opendcs
 # Add add in the custom algos
 COPY --from=algo_builder /home/gradle/project/distribution/build/install/district-algorithms/ /dcs_user_dir/dep/
 #HEALTHCHECK --interval=2m --timeout=30s --start-period=60s --retries=3 CMD [ "/appstarter", "--check" ]
-COPY --chmod=0555 --from=appstarter_builder /appstarter /
+COPY --chmod=0555 --from=appstarter_builder /usr/src/app/appstarter /
 COPY scripts/logfilter.txt /dcs_user_dir/
 ENV IMAGE_MARKER=${MARKER}
 ENTRYPOINT ["/appstarter"]
