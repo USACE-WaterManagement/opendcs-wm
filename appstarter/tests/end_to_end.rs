@@ -54,6 +54,12 @@ impl Harness {
 
     /// Starts appstarter with the environment the compproc container image gets.
     fn start(&self) -> Child {
+        self.start_with(&[])
+    }
+
+    /// `start` with extra variables, used for the ones that tune the restart
+    /// policy so a restart does not have to wait out the production delays.
+    fn start_with(&self, extra: &[(&str, &str)]) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_appstarter"));
         command
             .arg("mil.usace.army.cwms.compcomp.CompProcessor")
@@ -68,7 +74,11 @@ impl Harness {
             .env("CWMS_OFFICE", "SPK")
             .env("KEYGENERATOR", "decodes.sql.OracleSequenceKeyGenerator")
             .env("APPLICATION_NAME", "compproc")
-            .env("MARKERS", &self.markers)
+            .env("MARKERS", &self.markers);
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 fs::File::create(&self.stdout).expect("stdout file"),
@@ -99,6 +109,11 @@ impl Harness {
                 )
             },
         )
+    }
+
+    /// What a fake java process has written to `name` so far, without waiting.
+    fn marker(&self, name: &str) -> String {
+        fs::read_to_string(self.markers.join(name)).unwrap_or_default()
     }
 
     fn stderr_contains_soon(&self, needle: &str) -> bool {
@@ -166,7 +181,9 @@ echo "$class" > "$MARKERS/$app"
 #[test]
 fn starts_one_application_per_configured_computation_application() {
     let harness = Harness::new(FAKE_JAVA);
-    let mut child = harness.start();
+    // Restarting is switched off for this test: the fake java exits as soon as
+    // it has written its marker, and the container has to come down with it.
+    let mut child = harness.start_with(&[("MAX_RESTART_ATTEMPTS", "0")]);
 
     // The lister runs first, against the utility profile, and it needs the
     // jars from both the user and the install directory.
@@ -284,6 +301,165 @@ while [ ! -f "$MARKERS/SPK_Good-stopped" ]; do sleep 0.1; done
         !harness.stderr().contains("killing it"),
         "the application had to be killed: {}",
         harness.stderr()
+    );
+}
+
+#[test]
+fn a_failed_application_is_started_again() {
+    // The fake java gives up on its first run and behaves afterwards. Nobody is
+    // around to restart the pod, so the supervisor has to bring it back.
+    let harness = Harness::new(
+        r#"
+class="$2"
+app="$6"
+if [ "$class" = "mil.usace.army.opendcs.support.ListCompApps" ]; then
+    printf '[{"appName": "SPK_Flaky", "appId": 1, "properties": {"cwbi-app": "compproc"}}]'
+    exit 0
+fi
+
+runs="$MARKERS/$app-runs"
+count=$(( $(cat "$runs" 2>/dev/null || echo 0) + 1 ))
+echo "$count" > "$runs"
+if [ "$count" -lt 2 ]; then
+    echo "attempt $count is giving up" >&2
+    exit 1
+fi
+
+trap 'echo stopped > "$MARKERS/SPK_Flaky-stopped"; exit 0' TERM
+echo alive > "$MARKERS/SPK_Flaky"
+while [ ! -f "$MARKERS/SPK_Flaky-stopped" ]; do sleep 0.1; done
+"#,
+    );
+    let mut child = harness.start_with(&[("RESTART_DELAY_SECONDS", "1")]);
+
+    assert_eq!(
+        harness.wait_for_marker("SPK_Flaky").trim(),
+        "alive",
+        "the application was never started a second time"
+    );
+    assert_eq!(
+        harness.marker("SPK_Flaky-runs").trim(),
+        "2",
+        "the application was not started exactly twice"
+    );
+
+    let stderr = harness.stderr();
+    assert!(
+        stderr.contains("App SPK/SPK_Flaky has died"),
+        "the failure was not reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("Restarting in 1s (restart 1 of 10)"),
+        "the restart was not announced: {stderr}"
+    );
+    assert!(
+        child.try_wait().ok().flatten().is_none(),
+        "appstarter came down while an application could still be restarted: {stderr}"
+    );
+
+    // The restarted application is supervised like any other one.
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "appstarter exited with {status}");
+    assert_eq!(
+        harness.wait_for_marker("SPK_Flaky-stopped").trim(),
+        "stopped",
+        "the restarted application was not asked to stop"
+    );
+}
+
+#[test]
+fn an_application_that_never_stays_up_is_given_up_on() {
+    let harness = Harness::new(
+        r#"
+class="$2"
+if [ "$class" = "mil.usace.army.opendcs.support.ListCompApps" ]; then
+    printf '[{"appName": "SPK_Down", "appId": 1, "properties": {"cwbi-app": "compproc"}}]'
+    exit 0
+fi
+echo "unable to reach the database" >&2
+exit 1
+"#,
+    );
+    let mut child = harness.start_with(&[
+        ("RESTART_DELAY_SECONDS", "0"),
+        ("MAX_RESTART_ATTEMPTS", "1"),
+    ]);
+
+    // The original start plus the one restart that is allowed, and then nothing
+    // left to supervise: the container exits with a failure so the runtime
+    // replaces the pod instead of restarting a java virtual machine forever.
+    let status = child.wait().expect("wait");
+    assert!(
+        !status.success(),
+        "appstarter stayed up with nothing running"
+    );
+
+    let stderr = harness.stderr();
+    assert!(
+        stderr.contains("Restarting in 0s (restart 1 of 1)"),
+        "the restart was not announced: {stderr}"
+    );
+    assert!(
+        stderr.contains("Giving up after 2 failed attempt(s)"),
+        "the failing application was never given up on: {stderr}"
+    );
+    assert!(
+        stderr.contains("All controlled applications have exited."),
+        "no fatal message: {stderr}"
+    );
+}
+
+#[test]
+fn giving_up_on_one_application_does_not_stop_the_others() {
+    let harness = Harness::new(
+        r#"
+class="$2"
+app="$6"
+if [ "$class" = "mil.usace.army.opendcs.support.ListCompApps" ]; then
+    printf '[{"appName": "SPK_Good", "appId": 1, "properties": {"cwbi-app": "compproc"}}, {"appName": "SPK_Down", "appId": 2, "properties": {"cwbi-app": "compproc"}}]'
+    exit 0
+fi
+if [ "$app" = "SPK_Down" ]; then
+    echo "unable to reach the database" >&2
+    exit 1
+fi
+trap 'echo stopped > "$MARKERS/SPK_Good-stopped"; exit 0' TERM
+echo alive > "$MARKERS/SPK_Good"
+while [ ! -f "$MARKERS/SPK_Good-stopped" ]; do sleep 0.1; done
+"#,
+    );
+    let mut child = harness.start_with(&[
+        ("RESTART_DELAY_SECONDS", "0"),
+        ("MAX_RESTART_ATTEMPTS", "1"),
+    ]);
+
+    harness.wait_for_marker("SPK_Good");
+    assert!(
+        harness.stderr_contains_soon("Giving up"),
+        "the failing application was never given up on: {}",
+        harness.stderr()
+    );
+    assert!(
+        child.try_wait().ok().flatten().is_none(),
+        "one hopeless application took the container down: {}",
+        harness.stderr()
+    );
+    assert!(
+        harness.stderr_contains_soon("Have 1 apps running"),
+        "the healthy application was not counted: {}",
+        harness.stderr()
+    );
+
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "appstarter exited with {status}");
+    assert_eq!(
+        harness.wait_for_marker("SPK_Good-stopped").trim(),
+        "stopped",
+        "the healthy application was not asked to stop"
     );
 }
 

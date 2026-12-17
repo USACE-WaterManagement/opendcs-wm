@@ -25,8 +25,12 @@ channels.
    under `DCSTOOL_HOME`) and the system properties OpenDCS expects, then starts
    `java @args-<OFFICE>-<appName> <MainClass> -P <profile> -a <appName>`.
 7. Copies each application's output as it arrives and checks every 5 seconds
-   whether they are still alive. Once every application has exited it exits
-   with a failure status so the container runtime replaces the pod.
+   whether they are still alive. An application that has exited, cleanly or not,
+   is started again after a short delay that doubles for every consecutive
+   failure, so an application that cannot work keeps the container busy instead
+   of bringing it down. Once no application is running and none of them will be
+   started again it exits with a failure status so the container runtime
+   replaces the pod.
 
 ## Usage
 
@@ -52,6 +56,39 @@ class are ignored, the container runtime sometimes appends its own.
 | `DATATYPE_STANDARD` | `SiteNameTypePreference` and `dataTypeStdPreference` | yes |
 | `DB_AUTH` | `dbAuthFile` in the profile | no, defaults to `env-auth-source:username=DATABASE_USERNAME,password=DATABASE_PASSWORD` |
 | `KEYGENERATOR` | available to templates as `.Env.KeyGenerator` | no |
+| `RESTART_DELAY_SECONDS` | delay before the first restart of an application that exited | no, defaults to `5` |
+| `MAX_RESTART_ATTEMPTS` | how many times an application that keeps failing is restarted | no, defaults to `10`, `0` never restarts |
+
+## Restarting applications
+
+Every application that exits is started again, whatever its exit status was:
+these are long running daemons, so one that finishes on its own has finished
+too early. What happens next is the restart policy, reported at startup:
+
+```
+Restart policy: first restart after 5s, up to 10 in a row
+```
+
+* An application that dies is left alone for `RESTART_DELAY_SECONDS`, then the
+  delay is doubled for every further failure in a row and capped at 5 minutes,
+  so a computation application that cannot reach the database costs one java
+  virtual machine every few minutes rather than one every few seconds.
+* An application that has been up for 5 minutes is healthy again, so the next
+  time it fails it is restarted after the normal delay rather than the capped
+  one.
+* An application that fails `MAX_RESTART_ATTEMPTS` times in a row is given up
+  on and reported as an error. The others keep running.
+* appstarter exits with a failure status when nothing is running and nothing is
+  coming back, which is what tells the container runtime to replace the pod.
+  Setting `MAX_RESTART_ATTEMPTS=0` turns restarting off and gives the Go
+  version's behaviour: the first application to exit takes the container down.
+
+Restarts are visible in the log as they happen:
+
+```
+App SPK/SPK_Flow has died with exit status: 1
+{"app":"SPK/SPK_Flow","level":"info","msg":"Restarting in 10s (restart 2 of 10)"}
+```
 
 ## Output
 
@@ -98,7 +135,9 @@ entrypoint of the `apps` image.
   implementation for the test environment. If the rendered profile changes, that
   test tells you.
 * `tests/end_to_end.rs` runs the real binary against a fake `java` on the PATH,
-  so supervision, shutdown and file layout are covered without a database.
+  so supervision, restarting, shutdown and file layout are covered without a
+  database. Restart delays are set through the environment there to keep the
+  tests quick.
 * As PID 1 in the container this process handles SIGTERM and SIGINT and asks its
   java children to stop, giving them 20 seconds before killing them.
 
@@ -108,10 +147,13 @@ Behaviour a reviewer should know about:
 
 * A single application that fails to start no longer takes the container down;
   the others keep running, and it is still fatal when nothing is left running.
+* Failed applications are restarted, with the backoff described in
+  [Restarting applications](#restarting-applications). The Go version started
+  each application once and waited for the container to be replaced.
 * Dead applications are pruned correctly. The Go loop removed the wrong entries
   while iterating, which could drop a running application or leave a dead one.
-* Applications are started once. The Go version started the `ListCompApps`
-  utility twice, once in the background and once to capture its output.
+* The `ListCompApps` utility is started once. The Go version started it twice,
+  once in the background and once to capture its output.
 * Stopping the container sends SIGTERM to the java processes instead of letting
   them be killed when it goes away.
 * Options and profile files are truncated before being rewritten. The Go version
@@ -123,11 +165,21 @@ Behaviour a reviewer should know about:
 * `DB_AUTH` is not echoed into the startup summary; it is still written into the
   profiles, which is where OpenDCS reads it from.
 
-Known limitations, unchanged from the Go version:
+Known limitations:
 
-* Applications are not restarted. A computation application that exits is
-  reported and forgotten; the container only comes back when the last one goes
-  and the runtime replaces the pod.
+* The applications to run are read from the database at startup only. One that
+  is added or retagged while the container is running is not started until the
+  pod is replaced, and one that is removed from the database keeps being
+  restarted.
+* A restart reuses the class path built at startup, so a jar that appears in
+  `DCSTOOL_USERDIR` or `DCSTOOL_HOME` afterwards only takes effect when the pod
+  is replaced.
+* Applications that give up are not tried again later, so an application that
+  needs the database for an hour and a half takes its slot with it until the
+  rest of them go and the pod is replaced.
+
+Unchanged from the Go version:
+
 * Grandchildren that java leaves behind are reparented to this process, which is
   PID 1, and are not reaped. Java applications normally wait for their own
   subprocesses, so this has not been a problem, but it is what a real init would
