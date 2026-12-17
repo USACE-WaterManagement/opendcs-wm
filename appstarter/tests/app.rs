@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use appstarter::app;
 use appstarter::profile::Profile;
@@ -72,6 +73,7 @@ fn the_options_file_matches_what_java_needs() {
             "-cp /user/a.jar:/install/b.jar\n",
             "-Xms300m\n",
             "-Xmx300m\n",
+            "-XX:-UseBASE64Intrinsics\n",
             "-DDCSTOOL_HOME=/tmp/installDir\n",
             "-DDCSTOOL_USERDIR=/tmp/userDir\n",
             "-DDECODES_INSTALL_DIR=/tmp/installDir\n",
@@ -122,4 +124,53 @@ fn the_command_line_matches_the_go_version() {
          mil.usace.army.opendcs.cwms.compcomp.CompProcessor \
          -P compproc.profile -a compproc"
     );
+}
+
+#[test]
+fn restart_delays_double_until_they_reach_the_cap() {
+    let policy = app::RestartPolicy {
+        initial_delay: Duration::from_secs(5),
+        max_delay: Duration::from_secs(60),
+        ..app::RestartPolicy::default()
+    };
+
+    assert_eq!(policy.delay_for(1), Duration::from_secs(5));
+    assert_eq!(policy.delay_for(2), Duration::from_secs(10));
+    assert_eq!(policy.delay_for(3), Duration::from_secs(20));
+    assert_eq!(policy.delay_for(4), Duration::from_secs(40));
+    assert_eq!(
+        policy.delay_for(5),
+        Duration::from_secs(60),
+        "should be capped"
+    );
+    // A long failure streak must not overflow into a nonsense delay.
+    assert_eq!(policy.delay_for(u32::MAX), Duration::from_secs(60));
+}
+
+#[test]
+fn the_restart_policy_can_be_set_from_the_environment() {
+    let policy = app::RestartPolicy::from_lookup(|name| match name {
+        app::RESTART_DELAY_SECONDS => Some("30".to_string()),
+        app::MAX_RESTART_ATTEMPTS => Some("0".to_string()),
+        _ => None,
+    });
+    assert_eq!(policy.initial_delay, Duration::from_secs(30));
+    assert_eq!(policy.max_restarts, 0, "restarting should be turned off");
+
+    // A typo in one of them is reported, it is not a reason to refuse to start
+    // the container, so the default is kept.
+    let policy = app::RestartPolicy::from_lookup(|name| match name {
+        app::RESTART_DELAY_SECONDS => Some("half a minute".to_string()),
+        app::MAX_RESTART_ATTEMPTS => Some("-1".to_string()),
+        _ => None,
+    });
+    assert_eq!(policy, app::RestartPolicy::default());
+
+    // The first delay never asks for more than the policy is willing to wait.
+    let policy = app::RestartPolicy::from_lookup(|name| match name {
+        app::RESTART_DELAY_SECONDS => Some("99999".to_string()),
+        _ => None,
+    });
+    assert_eq!(policy.initial_delay, policy.max_delay);
+    assert_eq!(policy.delay_for(1), policy.max_delay);
 }
