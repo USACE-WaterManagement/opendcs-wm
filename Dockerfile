@@ -1,4 +1,4 @@
-ARG VERSION="sha-b4e67b2"
+ARG VERSION="main-2026.12.17"
 ARG MARKER="a"
 
 # Intermediate container here to build the appstarter supervisor
